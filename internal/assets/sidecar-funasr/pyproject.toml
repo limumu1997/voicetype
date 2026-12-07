@@ -2,7 +2,7 @@
 name = "voicetype-sidecar-funasr"
 version = "0.1.0"
 description = "Fun-ASR-Nano transcription sidecar for voicetype"
-requires-python = ">=3.10"
+requires-python = ">=3.10,<3.14"
 # 独立环境：funasr 与 qwen-asr 各自钉 transformers，混装易冲突。
 # torch 不钉版本，与 qwen 环境解析到同一版本时 uv 直接复用缓存，不重复下载。
 # fun_asr_nano 自 funasr 1.4.16 起内置（含 Qwen3 LLM，需较新 transformers）。
@@ -11,6 +11,19 @@ dependencies = [
     "torch",
     "torchaudio",
     "transformers>=4.51",
+]
+
+[[tool.uv.index]]
+name = "pytorch-cu126"
+url = "https://download.pytorch.org/whl/cu126"
+explicit = true
+
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cu126", marker = "sys_platform == 'win32'" },
+]
+torchaudio = [
+    { index = "pytorch-cu126", marker = "sys_platform == 'win32'" },
 ]
 
 [tool.uv]

@@ -31,9 +31,34 @@ _proto = sys.stdout
 
 def _ensure_cuda_libs():
     """faster-whisper(CTranslate2) 需要能找到 pip 安装的 cuBLAS/cuDNN。
-    把它们的目录加进 LD_LIBRARY_PATH 后 re-exec 自身一次。
+    Linux 把它们的目录加进 LD_LIBRARY_PATH 后 re-exec 自身一次；
+    Windows 用 os.add_dll_directory + PATH，无需 re-exec。
     （仅 whisper 后端需要；torch 自带 CUDA，不走这里。）"""
     if os.environ.get("VOICETYPE_LDPATH_SET") == "1":
+        return
+    if sys.platform == "win32":
+        os.environ["VOICETYPE_LDPATH_SET"] = "1"
+        dirs = []
+        try:
+            import nvidia.cublas as _cublas
+            import nvidia.cudnn as _cudnn
+            for pkg in (_cublas, _cudnn):
+                base = os.path.dirname(pkg.__file__)
+                for sub in ("bin", "lib"):
+                    cand = os.path.join(base, sub)
+                    if os.path.isdir(cand):
+                        dirs.append(cand)
+        except Exception:
+            return
+        if dirs:
+            for d in dirs:
+                if hasattr(os, "add_dll_directory"):
+                    try:
+                        os.add_dll_directory(d)
+                    except OSError:
+                        pass
+            old = os.environ.get("PATH", "")
+            os.environ["PATH"] = os.pathsep.join(dirs + ([old] if old else []))
         return
     dirs = []
     try:
@@ -200,9 +225,38 @@ def make_funasr_backend(model_name, device, vad):
         _log(f"[sidecar] {dev} init failed ({e}); fallback to cpu")
         model = AutoModel(model=model_name, device="cpu", **kw)
 
+    name_lower = model_name.lower()
+    is_sensevoice = "sensevoice" in name_lower
+    is_paraformer = "paraformer" in name_lower
+
     def transcribe(wav, lang, hotwords):
-        kw = {"itn": True, "disable_pbar": True}  # itn: 数字/日期规范化 + 标点
         lang = (lang or "").strip()
+        if is_sensevoice:
+            kw = {
+                "language": "auto" if lang in ("", "auto") else lang.lower(),
+                "use_itn": True,
+                "disable_pbar": True,
+            }
+            res = model.generate(input=[wav], cache={}, batch_size=1, **kw)
+            if not res:
+                return ""
+            text = (res[0].get("text") or "").strip()
+            try:
+                from funasr.utils.postprocess_utils import rich_transcription_postprocess
+                return rich_transcription_postprocess(text).strip()
+            except Exception:
+                return re.sub(r"<\|[^|]+\|>", "", text).strip()
+
+        if is_paraformer:
+            kw = {"disable_pbar": True}
+            if hotwords:
+                kw["hotwords"] = " ".join(hotwords)
+            res = model.generate(input=[wav], cache={}, batch_size=1, **kw)
+            if not res:
+                return ""
+            return (res[0].get("text") or "").strip()
+
+        kw = {"itn": True, "disable_pbar": True}  # itn: 数字/日期规范化 + 标点
         if lang not in ("", "auto"):
             kw["language"] = _FUNASR_LANG.get(lang.lower(), lang)
         if hotwords:
@@ -225,7 +279,9 @@ def main():
     if backend not in ("qwen", "funasr"):
         _ensure_cuda_libs()  # 可能 re-exec，必须在重定向 stdout 之前
 
-    _proto = os.fdopen(os.dup(1), "w", encoding="utf-8")
+    if hasattr(sys.stdin, "reconfigure"):
+        sys.stdin.reconfigure(encoding="utf-8")
+    _proto = os.fdopen(os.dup(1), "w", encoding="utf-8", buffering=1)
     os.dup2(2, 1)
     sys.stdout = sys.stderr
 

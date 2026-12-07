@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -36,6 +37,7 @@ func (d *Daemon) serveWeb(addr string) error {
 	mux.HandleFunc("POST /api/restart", d.apiRestart)
 	mux.HandleFunc("POST /api/test", d.apiTest)
 	mux.HandleFunc("POST /api/sound", d.apiSound)
+	mux.HandleFunc("POST /api/toggle", d.apiToggle)
 	log.Printf("config ui on http://%s", addr)
 	return http.ListenAndServe(addr, localOnly(addr, mux))
 }
@@ -60,16 +62,18 @@ func localOnly(addr string, next http.Handler) http.Handler {
 	})
 }
 
-type audioSource struct {
-	Name string `json:"name"`
-	Desc string `json:"desc"`
-}
-
 func (d *Daemon) apiState(w http.ResponseWriter, r *http.Request) {
 	saved := LoadConfig().Map()
 	running := d.cfg.Map()
 	d.mu.Lock()
-	running["sound"] = d.sound // applied live, never needs a restart
+	running["sound"] = d.sound
+	running["mode"] = d.mode
+	running["strip_punct"] = d.stripPunct
+	running["hotkey"] = d.hotkey
+	loadErr := ""
+	if d.loadErr != nil {
+		loadErr = d.loadErr.Error()
+	}
 	d.mu.Unlock()
 	restart := false
 	for k, v := range saved {
@@ -77,12 +81,6 @@ func (d *Daemon) apiState(w http.ResponseWriter, r *http.Request) {
 			restart = true
 		}
 	}
-	d.mu.Lock()
-	loadErr := ""
-	if d.loadErr != nil {
-		loadErr = d.loadErr.Error()
-	}
-	d.mu.Unlock()
 	hotwords, _ := os.ReadFile(HotwordsPath())
 	replace, _ := os.ReadFile(ReplacePath())
 	writeJSON(w, map[string]any{
@@ -94,9 +92,12 @@ func (d *Daemon) apiState(w http.ResponseWriter, r *http.Request) {
 		"hotwords":      string(hotwords),
 		"replace":       string(replace),
 		"replacePath":   ReplacePath(),
-		"sources":       listSources(),
+		"sources":       ListSources(),
 		"gpu":           gpuMemory(),
-		"systemd":       os.Getenv("INVOCATION_ID") != "",
+		"systemd":       canRestartDaemon(),
+		"canRestart":    canRestartDaemon(),
+		"os":            runtime.GOOS,
+		"logPath":       LogFilePath(),
 		"version":       Version,
 		"configPath":    ConfigPath(),
 		"hotwordsPath":  HotwordsPath(),
@@ -121,15 +122,46 @@ func (d *Daemon) apiConfig(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "backend 只能是 whisper / qwen / funasr", http.StatusBadRequest)
 		return
 	}
+	switch values["mode"] {
+	case "paste", "clipboard", "":
+	default:
+		http.Error(w, "mode 只能是 paste / clipboard", http.StatusBadRequest)
+		return
+	}
+	switch values["strip_punct"] {
+	case "on", "off", "":
+	default:
+		http.Error(w, "strip_punct 只能是 on / off", http.StatusBadRequest)
+		return
+	}
+	if runtime.GOOS == "windows" {
+		if hk, ok := values["hotkey"]; ok && hk != "" && hk != d.getHotkey() {
+			if err := applyHotkeyLive(hk); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+		}
+	}
 	if err := SaveConfig(values); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 	d.mu.Lock()
-	if v, ok := values["sound"]; ok {
+	if v, ok := values["sound"]; ok && v != "" {
 		d.sound = v
 	}
+	if v, ok := values["mode"]; ok && v != "" {
+		d.mode = v
+	}
+	if v, ok := values["strip_punct"]; ok && v != "" {
+		d.stripPunct = v
+	}
+	if v, ok := values["hotkey"]; ok && v != "" {
+		d.hotkey = v
+	}
+	mode, punct, hk := d.mode, d.stripPunct, d.hotkey
 	d.mu.Unlock()
+	updateTrayConfig(mode, punct, hk)
 	log.Printf("config saved from web ui")
 	d.apiState(w, r)
 }
@@ -158,21 +190,22 @@ func saveTextFile(path func() string) http.HandlerFunc {
 	}
 }
 
-// apiRestart restarts the service through systemd so the new config is read.
-// --no-block because systemctl runs inside our own cgroup and is killed along
-// with us; the restart job itself lives in the systemd manager.
 func (d *Daemon) apiRestart(w http.ResponseWriter, r *http.Request) {
-	if os.Getenv("INVOCATION_ID") == "" {
+	if !canRestartDaemon() {
 		http.Error(w, "守护进程不是由 systemd 启动的，请手动重启", http.StatusConflict)
 		return
 	}
 	writeJSON(w, map[string]any{"ok": true})
 	go func() {
 		time.Sleep(200 * time.Millisecond)
-		if out, err := exec.Command("systemctl", "--user", "restart", "--no-block", "voicetype").CombinedOutput(); err != nil {
-			log.Printf("restart: %v: %s", err, out)
+		if err := triggerRestart(d); err != nil {
+			log.Printf("restart: %v", err)
 		}
 	}()
+}
+
+func (d *Daemon) apiToggle(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, map[string]any{"status": d.toggle()})
 }
 
 // apiSound previews a cue setting: its start cue, then its stop cue.
@@ -264,25 +297,6 @@ func wavLevel(path string) (rmsDb, peakDb float64, err error) {
 		return math.Round(20*math.Log10(x/32768)*10) / 10
 	}
 	return db(math.Sqrt(sum / float64(max(n, 1)))), db(peak), nil
-}
-
-// listSources lists PipeWire capture sources (monitors excluded) via pactl.
-func listSources() []audioSource {
-	out, err := exec.Command("pactl", "-f", "json", "list", "sources").Output()
-	if err != nil {
-		return nil
-	}
-	var raw []struct{ Name, Description string }
-	if json.Unmarshal(out, &raw) != nil {
-		return nil
-	}
-	var srcs []audioSource
-	for _, s := range raw {
-		if !strings.HasSuffix(s.Name, ".monitor") {
-			srcs = append(srcs, audioSource{s.Name, s.Description})
-		}
-	}
-	return srcs
 }
 
 // gpuMemory reports used/total VRAM, or "" without an NVIDIA GPU.

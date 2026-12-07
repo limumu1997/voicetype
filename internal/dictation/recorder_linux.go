@@ -1,9 +1,13 @@
+//go:build linux
+
 package dictation
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
+	"strings"
 	"syscall"
 )
 
@@ -56,4 +60,23 @@ func (r *recorder) stop() (string, error) {
 		return "", fmt.Errorf("no audio captured")
 	}
 	return r.path, nil
+}
+
+// ListSources lists PipeWire capture sources (monitors excluded) via pactl.
+func ListSources() []AudioSource {
+	out, err := exec.Command("pactl", "-f", "json", "list", "sources").Output()
+	if err != nil {
+		return nil
+	}
+	var raw []struct{ Name, Description string }
+	if json.Unmarshal(out, &raw) != nil {
+		return nil
+	}
+	var srcs []AudioSource
+	for _, s := range raw {
+		if !strings.HasSuffix(s.Name, ".monitor") {
+			srcs = append(srcs, AudioSource{s.Name, s.Description})
+		}
+	}
+	return srcs
 }

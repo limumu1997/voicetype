@@ -98,3 +98,8 @@ func hasPrefixAt(rs []rune, i int, p []rune) bool {
 	}
 	return true
 }
+
+// stripTrailingPunct removes trailing sentence punctuation (handy for game chat).
+func stripTrailingPunct(text string) string {
+	return strings.TrimRight(strings.TrimSpace(text), "。！？，、；.!?,; ")
+}

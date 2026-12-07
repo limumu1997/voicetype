@@ -5,20 +5,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
-// DataDir is where the extracted sidecar and the uv environment live.
-func DataDir() string {
-	if d := os.Getenv("XDG_DATA_HOME"); d != "" {
-		return filepath.Join(d, "voicetype")
-	}
-	home, _ := os.UserHomeDir()
-	return filepath.Join(home, ".local", "share", "voicetype")
-}
-
 // SidecarDir holds the extracted transcribe.py + pyproject.toml + .venv for the
-// faster-whisper backend. transcribe.py is shared by both backends.
+// faster-whisper backend. transcribe.py is shared by all backends.
 func SidecarDir() string {
 	return filepath.Join(DataDir(), "sidecar")
 }
@@ -47,24 +39,6 @@ func BackendDir(backend string) string {
 	return SidecarDir()
 }
 
-// SocketPath is the unix socket the daemon listens on and `toggle` connects to.
-func SocketPath() string {
-	if r := os.Getenv("XDG_RUNTIME_DIR"); r != "" {
-		return filepath.Join(r, "voicetype.sock")
-	}
-	return filepath.Join(os.TempDir(), "voicetype.sock")
-}
-
-// ConfigDir holds the user's persistent config, deliberately separate from the
-// systemd unit so reinstalling the service never clobbers it.
-func ConfigDir() string {
-	if d := os.Getenv("XDG_CONFIG_HOME"); d != "" {
-		return filepath.Join(d, "voicetype")
-	}
-	home, _ := os.UserHomeDir()
-	return filepath.Join(home, ".config", "voicetype")
-}
-
 // ConfigPath is the TOML config the daemon reads at startup.
 func ConfigPath() string {
 	return filepath.Join(ConfigDir(), "config.toml")
@@ -85,25 +59,29 @@ func ReplacePath() string {
 // Config is the runtime configuration. Values come from config.toml, and any
 // matching VOICETYPE_* env var overrides the file (handy for one-off runs).
 type Config struct {
-	Backend string // backend / VOICETYPE_BACKEND ("whisper" | "qwen" | "funasr")
-	Model   string // model / VOICETYPE_MODEL — name or local dir, must match Backend
-	Device  string // device / VOICETYPE_DEVICE
-	Compute string // compute / VOICETYPE_COMPUTE
-	Lang    string // lang / VOICETYPE_LANG ("" = auto)
-	Source  string // source / VOICETYPE_SOURCE ("" = default mic)
-	Web     string // web / VOICETYPE_WEB — config UI listen addr ("off" disables)
-	Sound   string // sound / VOICETYPE_SOUND — start/stop cue preset, or "off"
-	VAD     string // vad / VOICETYPE_VAD — funasr VAD segmenter (name or local dir), "off" disables
+	Backend    string // backend / VOICETYPE_BACKEND ("whisper" | "qwen" | "funasr")
+	Model      string // model / VOICETYPE_MODEL — name or local dir, must match Backend
+	Device     string // device / VOICETYPE_DEVICE
+	Compute    string // compute / VOICETYPE_COMPUTE
+	Lang       string // lang / VOICETYPE_LANG ("" = auto)
+	Source     string // source / VOICETYPE_SOURCE ("" = default mic)
+	Web        string // web / VOICETYPE_WEB — config UI listen addr ("off" disables)
+	Sound      string // sound / VOICETYPE_SOUND — start/stop cue preset, or "off"
+	VAD        string // vad / VOICETYPE_VAD — funasr VAD segmenter (name or local dir), "off" disables
+	Mode       string // mode / VOICETYPE_MODE — "paste" or "clipboard"
+	StripPunct string // strip_punct / VOICETYPE_STRIP_PUNCT — "on" or "off"
+	Hotkey     string // hotkey / VOICETYPE_HOTKEY — Windows global hotkey (e.g. "F8", "Alt+V")
 }
 
 // ConfigKeys are the config.toml keys, in the order the template lists them.
-var ConfigKeys = []string{"backend", "model", "device", "compute", "lang", "vad", "source", "sound", "web"}
+var ConfigKeys = []string{"backend", "model", "device", "compute", "lang", "vad", "source", "sound", "mode", "strip_punct", "hotkey", "web"}
 
 // Map returns the config as config.toml key/value pairs.
 func (c Config) Map() map[string]string {
 	return map[string]string{
 		"backend": c.Backend, "model": c.Model, "device": c.Device,
-		"compute": c.Compute, "lang": c.Lang, "source": c.Source, "sound": c.Sound, "web": c.Web, "vad": c.VAD,
+		"compute": c.Compute, "lang": c.Lang, "source": c.Source, "sound": c.Sound,
+		"mode": c.Mode, "strip_punct": c.StripPunct, "hotkey": c.Hotkey, "web": c.Web, "vad": c.VAD,
 	}
 }
 
@@ -115,15 +93,18 @@ func LoadConfig() Config {
 		model = defaultModel(backend) // unset → backend-appropriate default
 	}
 	return Config{
-		Backend: backend,
-		Model:   model,
-		Device:  pick("VOICETYPE_DEVICE", f["device"], "cuda"),
-		Compute: pick("VOICETYPE_COMPUTE", f["compute"], "float16"),
-		Lang:    pick("VOICETYPE_LANG", f["lang"], ""),
-		Source:  pick("VOICETYPE_SOURCE", f["source"], ""),
-		Web:     pick("VOICETYPE_WEB", f["web"], "127.0.0.1:27865"),
-		Sound:   pick("VOICETYPE_SOUND", f["sound"], "on"),
-		VAD:     pick("VOICETYPE_VAD", f["vad"], "fsmn-vad"),
+		Backend:    backend,
+		Model:      model,
+		Device:     pick("VOICETYPE_DEVICE", f["device"], "cuda"),
+		Compute:    pick("VOICETYPE_COMPUTE", f["compute"], "float16"),
+		Lang:       pick("VOICETYPE_LANG", f["lang"], ""),
+		Source:     pick("VOICETYPE_SOURCE", f["source"], ""),
+		Web:        pick("VOICETYPE_WEB", f["web"], "127.0.0.1:27865"),
+		Sound:      pick("VOICETYPE_SOUND", f["sound"], "on"),
+		VAD:        pick("VOICETYPE_VAD", f["vad"], "fsmn-vad"),
+		Mode:       pick("VOICETYPE_MODE", f["mode"], defaultMode()),
+		StripPunct: pick("VOICETYPE_STRIP_PUNCT", f["strip_punct"], "off"),
+		Hotkey:     pick("VOICETYPE_HOTKEY", f["hotkey"], defaultHotkey()),
 	}
 }
 
@@ -180,13 +161,44 @@ func loadConfigFile() map[string]string {
 // value and the trailing comment (with its leading whitespace, or "").
 func splitValue(rhs string) (val, comment string) {
 	v := strings.TrimSpace(rhs)
-	if len(v) > 0 && (v[0] == '"' || v[0] == '\'') {
-		// Quoted: take the content up to the matching close quote; anything
-		// after it (e.g. an inline comment) is the comment.
-		q := v[0]
-		end := strings.IndexByte(v[1:], q)
+	if len(v) > 0 && v[0] == '"' {
+		// Basic TOML string: scan for an unescaped closing quote so escaped
+		// backslashes (e.g. Windows paths saved with %q) round-trip cleanly.
+		escaped := false
+		end := -1
+		for i := 1; i < len(v); i++ {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if v[i] == '\\' {
+				escaped = true
+				continue
+			}
+			if v[i] == '"' {
+				end = i
+				break
+			}
+		}
 		if end < 0 {
-			return strings.Trim(v, string(q)), "" // unterminated; best effort
+			return strings.Trim(v, `"`), "" // unterminated; best effort
+		}
+		quoted, rest := v[:end+1], v[end+1:]
+		if u, err := strconv.Unquote(quoted); err == nil {
+			val = u
+		} else {
+			val = quoted[1 : len(quoted)-1]
+		}
+		if i := strings.Index(rest, "#"); i >= 0 {
+			comment = "  " + rest[i:]
+		}
+		return val, comment
+	}
+	if len(v) > 0 && v[0] == '\'' {
+		// Literal TOML string: no escape processing.
+		end := strings.IndexByte(v[1:], '\'')
+		if end < 0 {
+			return strings.Trim(v, "'"), "" // unterminated; best effort
 		}
 		val, rest := v[1:1+end], v[2+end:]
 		if i := strings.Index(rest, "#"); i >= 0 {
@@ -206,9 +218,8 @@ func splitValue(rhs string) (val, comment string) {
 // survives edits from the web UI. Keys missing from the file are appended.
 func SaveConfig(values map[string]string) error {
 	for k, v := range values {
-		// The tiny parser has no escapes, so these couldn't be read back.
-		if strings.ContainsAny(v, "\"\n") {
-			return fmt.Errorf("%s 不能包含双引号或换行", k)
+		if strings.ContainsAny(v, "\r\n") {
+			return fmt.Errorf("%s 不能包含换行", k)
 		}
 	}
 	path := ConfigPath()
@@ -216,7 +227,8 @@ func SaveConfig(values map[string]string) error {
 	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+	norm := strings.ReplaceAll(string(data), "\r\n", "\n")
+	lines := strings.Split(strings.TrimRight(norm, "\n"), "\n")
 	if len(data) == 0 {
 		lines = nil
 	}

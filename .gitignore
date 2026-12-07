@@ -1,3 +1,7 @@
 /voicetype
+/voicetype.exe
+/voicetype-gui.exe
 voicetype-bin
 *.wav
+__pycache__/
+*.pyc

@@ -11,7 +11,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sync"
-	"syscall"
 	"time"
 
 	"voicetype/internal/assets"
@@ -33,6 +32,7 @@ type sidecar struct {
 
 	done      chan struct{} // closed when the process exits
 	exitState string        // how it exited; valid after done is closed
+	cleanup   func()        // platform lifecycle handle cleanup (e.g. Windows Job Object)
 }
 
 type sidecarReq struct {
@@ -63,14 +63,16 @@ func startSidecar(cfg Config) (*sidecar, error) {
 	// process is a direct child: Pdeathsig then guarantees it dies with the
 	// daemon and never orphans, which would otherwise pin GPU memory.
 	var cmd *exec.Cmd
-	if py := filepath.Join(dir, ".venv", "bin", "python"); fileExists(py) {
+	if py := venvPython(dir); fileExists(py) {
 		cmd = exec.Command(py, script)
 	} else {
-		cmd = exec.Command(findUV(), "run", "--project", dir, "python", script)
+		cmd = exec.Command(FindUV(), "run", "--project", dir, "python", script)
 	}
 	cmd.Dir = dir
-	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
+	configureSidecarCmd(cmd)
 	cmd.Env = append(os.Environ(),
+		"PYTHONUTF8=1",
+		"PYTHONIOENCODING=utf-8",
 		"VOICETYPE_BACKEND="+cfg.Backend,
 		"VOICETYPE_MODEL="+cfg.Model,
 		"VOICETYPE_DEVICE="+cfg.Device,
@@ -88,17 +90,19 @@ func startSidecar(cfg Config) (*sidecar, error) {
 	if err != nil {
 		return nil, err
 	}
-	cmd.Stderr = os.Stderr // sidecar logs go to the daemon's stderr/journal
+	cmd.Stderr = sidecarStderr() // sidecar logs go to the daemon's stderr/log
 
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start sidecar: %w", err)
 	}
+	cleanup := attachSidecarLifecycle(cmd)
 
 	sc := &sidecar{
-		cmd:    cmd,
-		stdin:  stdin,
-		stdout: bufio.NewScanner(stdout),
-		done:   make(chan struct{}),
+		cmd:     cmd,
+		stdin:   stdin,
+		stdout:  bufio.NewScanner(stdout),
+		done:    make(chan struct{}),
+		cleanup: cleanup,
 	}
 	sc.stdout.Buffer(make([]byte, 0, 64*1024), 1<<20)
 	// Process.Wait (not Cmd.Wait) so the stdout pipe isn't closed under the
@@ -108,6 +112,9 @@ func startSidecar(cfg Config) (*sidecar, error) {
 			sc.exitState = err.Error()
 		} else {
 			sc.exitState = st.String()
+		}
+		if sc.cleanup != nil {
+			sc.cleanup()
 		}
 		close(sc.done)
 	}()
@@ -121,6 +128,9 @@ func startSidecar(cfg Config) (*sidecar, error) {
 		if r.Ready {
 			return sc, nil
 		}
+	}
+	if sc.cleanup != nil {
+		sc.cleanup()
 	}
 	return nil, fmt.Errorf("sidecar exited before ready")
 }
@@ -151,19 +161,6 @@ func (s *sidecar) transcribe(wav, lang string) (string, error) {
 		return "", fmt.Errorf("transcribe: %s", r.Error)
 	}
 	return r.Text, nil
-}
-
-// findUV resolves the uv binary by absolute path so the daemon works under
-// systemd --user, whose PATH excludes ~/.local/bin where uv is usually installed.
-func findUV() string {
-	if p, err := exec.LookPath("uv"); err == nil {
-		return p
-	}
-	home, _ := os.UserHomeDir()
-	if cand := filepath.Join(home, ".local", "bin", "uv"); fileExists(cand) {
-		return cand
-	}
-	return "uv"
 }
 
 func fileExists(p string) bool {

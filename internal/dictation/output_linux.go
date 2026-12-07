@@ -1,3 +1,5 @@
+//go:build linux
+
 package dictation
 
 import (
@@ -23,11 +25,15 @@ import (
 //
 // Clipboard paste (not simulated typing) because keystroke injection can't
 // produce CJK glyphs; the clipboard round-trip reproduces the text exactly.
+func copyToClipboard(text string) error {
+	return wlCopy(text)
+}
+
 func typeText(kbd *virtualKeyboard, text string, focus FocusKind) (bool, error) {
 	if strings.TrimSpace(text) == "" {
 		return false, nil
 	}
-	if err := wlCopy(text); err != nil {
+	if err := copyToClipboard(text); err != nil {
 		return false, err
 	}
 	if focus == FocusNone {

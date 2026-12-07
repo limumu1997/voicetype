@@ -3,14 +3,7 @@ package dictation
 import (
 	"bytes"
 	"encoding/binary"
-	"fmt"
-	"log"
 	"math"
-	"os"
-	"os/exec"
-	"path/filepath"
-	"sync"
-	"time"
 )
 
 // Start/stop cues are synthesized here rather than taken from the system sound
@@ -181,63 +174,4 @@ func soundName(setting string) string {
 		return setting
 	}
 	return SoundNames[0]
-}
-
-// cueFile renders the cue once into the runtime dir and returns its path.
-func cueFile(name string, stop bool) (string, error) {
-	which := "start"
-	if stop {
-		which = "stop"
-	}
-	dir := os.Getenv("XDG_RUNTIME_DIR")
-	if dir == "" {
-		dir = os.TempDir()
-	}
-	path := filepath.Join(dir, fmt.Sprintf("voicetype-cue-%s-%s.wav", name, which))
-	// Render once per process: the runtime dir outlives restarts, and a file
-	// from an older binary would keep playing a since-retuned cue.
-	renderedMu.Lock()
-	defer renderedMu.Unlock()
-	if rendered[path] {
-		return path, nil
-	}
-	c := cues[name][0]
-	if stop {
-		c = cues[name][1]
-	}
-	if err := os.WriteFile(path, c.render(), 0o644); err != nil {
-		return "", err
-	}
-	rendered[path] = true
-	return path, nil
-}
-
-var (
-	renderedMu sync.Mutex
-	rendered   = map[string]bool{}
-)
-
-// playCue plays the start or stop cue of a `sound` setting through PipeWire.
-// lead > 0 blocks up to that long: the start cue uses it so its loud body is
-// over before recording begins, while the faint tail rings on. Failures only
-// log, since a cue is optional.
-func playCue(setting string, stop bool, lead time.Duration) {
-	name := soundName(setting)
-	if name == "" {
-		return
-	}
-	path, err := cueFile(name, stop)
-	if err != nil {
-		log.Printf("render cue: %v", err)
-		return
-	}
-	cmd := exec.Command("pw-play", path)
-	if err := cmd.Start(); err != nil {
-		log.Printf("play cue: %v", err)
-		return
-	}
-	go cmd.Wait()
-	if lead > 0 {
-		time.Sleep(lead)
-	}
 }

@@ -1,104 +1,101 @@
 package dictation
 
 import (
-	"bufio"
 	"fmt"
 	"log"
-	"net"
 	"os"
-	"os/signal"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 )
 
 // Daemon owns the warm sidecar and the recording state machine, and serves
-// `toggle`/`status`/`quit` commands over a unix socket plus the config web UI.
+// commands plus the config web UI.
 type Daemon struct {
 	cfg Config
 	kbd *virtualKeyboard
 
-	mu      sync.Mutex
-	rec     *recorder // non-nil while recording
-	sound   string    // cue setting; changed live from the web UI
-	sc      *sidecar  // nil until the model has loaded
-	loadErr error     // why the sidecar failed to start, if it did
+	mu         sync.Mutex
+	rec        *recorder // non-nil while recording
+	sound      string    // cue setting; changed live from the web UI
+	mode       string    // output mode: "paste" | "clipboard"
+	stripPunct string    // "on" | "off"
+	hotkey     string    // Windows global hotkey string
+	sc         *sidecar  // nil until the model has loaded
+	loadErr    error     // why the sidecar failed to start, if it did
+	sidecarGen uint64    // incremented on reload so old sidecar exits don't trigger crash recovery
+	reloading  atomic.Bool
+	stopping   atomic.Bool
 }
 
-// RunDaemon opens the socket and web UI first, then loads the model, and
-// blocks until killed. Serving first means a hotkey press during the several
-// seconds of model loading gets a "loading" notice instead of "daemon not
-// running", and a model that fails to load leaves the daemon up so the web UI
-// can show the error and fix the config.
-func RunDaemon() error {
-	cfg := LoadConfig()
-	log.Printf("voicetype %s starting", Version)
-
-	kbd, err := openKeyboard()
-	if err != nil {
-		return err
+func newDaemon(cfg Config, kbd *virtualKeyboard) *Daemon {
+	return &Daemon{
+		cfg:        cfg,
+		kbd:        kbd,
+		sound:      cfg.Sound,
+		mode:       cfg.Mode,
+		stripPunct: cfg.StripPunct,
+		hotkey:     cfg.Hotkey,
 	}
-	defer kbd.close()
-	log.Printf("virtual keyboard ready")
+}
 
-	sock := SocketPath()
-	_ = os.Remove(sock) // clear any stale socket
-	ln, err := net.Listen("unix", sock)
-	if err != nil {
-		return fmt.Errorf("listen %s: %w", sock, err)
-	}
-	defer os.Remove(sock)
-	log.Printf("listening on %s", sock)
+func (d *Daemon) getMode() string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.mode
+}
 
-	d := &Daemon{cfg: cfg, kbd: kbd, sound: cfg.Sound}
-	if cfg.Web != "" && cfg.Web != "off" {
-		go func() {
-			if err := d.serveWeb(cfg.Web); err != nil {
-				log.Printf("web ui: %v", err)
-			}
-		}()
-	}
+func (d *Daemon) setMode(v string) {
+	d.mu.Lock()
+	d.mode = v
+	d.mu.Unlock()
+}
 
-	var stopping atomic.Bool
-	sigc := make(chan os.Signal, 1)
-	signal.Notify(sigc, syscall.SIGINT, syscall.SIGTERM)
-	go func() {
-		<-sigc
-		stopping.Store(true)
-		log.Printf("shutting down")
-		ln.Close()
-		os.Remove(sock)
-		kbd.close()
-		d.mu.Lock()
-		sc := d.sc
-		d.mu.Unlock()
-		if sc != nil {
-			sc.close()
-		}
-		os.Exit(0)
-	}()
+func (d *Daemon) getStripPunct() string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.stripPunct
+}
 
-	go d.loadSidecar(sock, &stopping)
+func (d *Daemon) setStripPunct(v string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.stripPunct = v
+}
 
-	for {
-		conn, err := ln.Accept()
-		if err != nil {
-			return nil // listener closed during shutdown
-		}
-		go d.handle(conn)
-	}
+func (d *Daemon) getHotkey() string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.hotkey
+}
+
+func (d *Daemon) setHotkey(v string) {
+	d.mu.Lock()
+	d.hotkey = v
+	d.mu.Unlock()
 }
 
 // loadSidecar starts the model and watches it. A failed load is retried a few
 // times (a transient OOM or a kill mid-load shouldn't stick), then kept for the
 // web UI rather than exiting: restarting on a bad config would just crash-loop.
-func (d *Daemon) loadSidecar(sock string, stopping *atomic.Bool) {
+func (d *Daemon) loadSidecar(gen uint64) {
+	d.mu.Lock()
 	cfg := d.cfg
+	d.mu.Unlock()
+
 	t0 := time.Now()
 	var sc *sidecar
 	var err error
 	for attempt, backoff := range []time.Duration{5 * time.Second, 15 * time.Second, 0} {
+		if d.stopping.Load() {
+			return
+		}
+		d.mu.Lock()
+		stale := d.sidecarGen != gen
+		d.mu.Unlock()
+		if stale {
+			return
+		}
 		log.Printf("starting sidecar (backend=%s model=%s device=%s compute=%s)...", cfg.Backend, cfg.Model, cfg.Device, cfg.Compute)
 		if sc, err = startSidecar(cfg); err == nil || backoff == 0 {
 			break
@@ -106,9 +103,20 @@ func (d *Daemon) loadSidecar(sock string, stopping *atomic.Bool) {
 		log.Printf("sidecar failed to start (attempt %d): %v; retrying in %s", attempt+1, err, backoff)
 		time.Sleep(backoff)
 	}
+
 	d.mu.Lock()
+	if d.sidecarGen != gen {
+		d.mu.Unlock()
+		if sc != nil {
+			sc.close()
+		}
+		return
+	}
 	d.sc, d.loadErr = sc, err
 	d.mu.Unlock()
+
+	updateTrayStatus(d.status())
+
 	if err != nil {
 		log.Printf("sidecar failed to start: %v", err)
 		notify("❌ 识别引擎启动失败（打开 voicetype config 查看）", 6000)
@@ -116,45 +124,63 @@ func (d *Daemon) loadSidecar(sock string, stopping *atomic.Bool) {
 	}
 	took := time.Since(t0).Seconds()
 	log.Printf("sidecar ready in %.1fs", took)
-	// Tell a crash recovery apart by the marker the watcher below leaves.
+
 	what := "语音输入已就绪"
-	if _, err := os.Stat(recoveredMarker()); err == nil {
-		os.Remove(recoveredMarker())
-		what = "语音输入已恢复"
+	if marker := recoveredMarker(); marker != "" {
+		if _, err := os.Stat(marker); err == nil {
+			os.Remove(marker)
+			what = "语音输入已恢复"
+		}
 	}
 	notify(fmt.Sprintf("🎙️ %s（%s，加载 %.0f 秒）", what, cfg.Backend, took), 4000)
 
-	// A sidecar that dies on its own (OOM, CUDA error, timeout kill) would leave
-	// every later toggle failing while the daemon looks healthy. Exit non-zero
-	// instead so systemd's Restart=on-failure brings both back with a fresh model.
+	// Watch for unexpected sidecar death (OOM, CUDA error, timeout kill).
 	<-sc.done
-	if stopping.Load() {
+	if d.stopping.Load() {
 		return
 	}
-	log.Printf("sidecar exited unexpectedly (%s); exiting for systemd to restart", sc.exitState)
-	notify("⚠️ 识别引擎退出，正在自动重启…", 4000)
-	os.WriteFile(recoveredMarker(), nil, 0o644)
-	os.Remove(sock)
-	os.Exit(1)
+	d.mu.Lock()
+	isCurrent := d.sidecarGen == gen
+	d.mu.Unlock()
+	if !isCurrent {
+		return
+	}
+	d.onSidecarCrash(sc.exitState)
 }
 
-func (d *Daemon) handle(conn net.Conn) {
-	defer conn.Close()
-	sc := bufio.NewScanner(conn)
-	if !sc.Scan() {
+// reloadSidecar closes the current sidecar (if any), reloads config.toml, and
+// starts a fresh sidecar inside the same process (used on Windows).
+func (d *Daemon) reloadSidecar() {
+	if !d.reloading.CompareAndSwap(false, true) {
 		return
 	}
-	switch cmd := sc.Text(); cmd {
-	case "toggle":
-		fmt.Fprintln(conn, d.toggle())
-	case "status":
-		fmt.Fprintln(conn, d.status())
-	case "quit":
-		fmt.Fprintln(conn, "bye")
-		os.Exit(0)
-	default:
-		fmt.Fprintf(conn, "unknown command: %s\n", cmd)
+	defer d.reloading.Store(false)
+
+	cfg := LoadConfig()
+	d.mu.Lock()
+	if d.rec != nil {
+		d.mu.Unlock()
+		notify("⚠️ 正在录音，请结束后再重启识别引擎", 3000)
+		return
 	}
+	d.sidecarGen++
+	gen := d.sidecarGen
+	oldSc := d.sc
+	d.sc = nil
+	d.loadErr = nil
+	d.cfg = cfg
+	d.sound = cfg.Sound
+	d.mode = cfg.Mode
+	d.stripPunct = cfg.StripPunct
+	d.hotkey = cfg.Hotkey
+	d.mu.Unlock()
+
+	updateTrayConfig(cfg.Mode, cfg.StripPunct, cfg.Hotkey)
+	updateTrayStatus("loading")
+	if oldSc != nil {
+		oldSc.close()
+	}
+	d.loadSidecar(gen)
 }
 
 // status is one of recording | idle | loading | error.
@@ -186,7 +212,7 @@ func (d *Daemon) engine() (*sidecar, string) {
 }
 
 // toggle flips between idle and recording. On the stop edge it transcribes the
-// captured audio and pastes the result into the focused window.
+// captured audio and outputs the result according to mode ("paste" or "clipboard").
 func (d *Daemon) toggle() string {
 	sc, why := d.engine()
 	if sc == nil {
@@ -208,6 +234,7 @@ func (d *Daemon) toggle() string {
 		}
 		d.rec = r
 		d.mu.Unlock()
+		updateTrayStatus("recording")
 		notify("🎤 录音中… 再按一次结束", 0)
 		time.AfterFunc(maxRecording, func() { d.autoStop(r) })
 		return "recording"
@@ -218,7 +245,11 @@ func (d *Daemon) toggle() string {
 	r := d.rec
 	d.rec = nil
 	sound := d.sound
+	mode := d.mode
+	stripPunct := d.stripPunct
+	lang := d.cfg.Lang
 	d.mu.Unlock()
+	updateTrayStatus("idle")
 	closeNotify() // drop the "recording" banner now, not after transcription (~20ms)
 
 	wav, err := r.stop()
@@ -230,11 +261,15 @@ func (d *Daemon) toggle() string {
 	}
 	defer os.Remove(wav)
 
-	// Look up the focus while the model runs; it rarely changes in that second.
+	// Look up the focus while the model runs when we're going to paste.
 	focusc := make(chan FocusKind, 1)
-	go func() { focusc <- DetectFocus() }()
+	if mode != "clipboard" {
+		go func() { focusc <- DetectFocus() }()
+	} else {
+		focusc <- FocusUnknown
+	}
 
-	text, err := sc.transcribe(wav, d.cfg.Lang)
+	text, err := sc.transcribe(wav, lang)
 	if err != nil {
 		log.Printf("transcribe: %v", err)
 		notify("❌ 转写失败: "+err.Error(), 4000)
@@ -246,6 +281,26 @@ func (d *Daemon) toggle() string {
 		return "empty"
 	}
 	text = applyRules(text, loadRules())
+	if stripPunct == "on" {
+		text = stripTrailingPunct(text)
+	}
+	if text == "" {
+		log.Printf("transcribed nothing after post-processing")
+		notify("🤔 没听清（无内容）", 2000)
+		return "empty"
+	}
+
+	if mode == "clipboard" {
+		if err := copyToClipboard(text); err != nil {
+			log.Printf("copy to clipboard: %v", err)
+			notify("❌ 复制到剪贴板失败: "+err.Error(), 4000)
+			return "error"
+		}
+		log.Printf("transcribed %d chars (clipboard mode)", len([]rune(text)))
+		notify("📋 已复制到剪贴板", 2500)
+		return "copied"
+	}
+
 	focus := <-focusc
 	log.Printf("transcribed %d chars, focus=%s", len([]rune(text)), focus)
 	pasted, err := typeText(d.kbd, text, focus)
@@ -284,23 +339,4 @@ func (d *Daemon) autoStop(r *recorder) {
 	log.Printf("recording hit the %s cap; stopping", maxRecording)
 	d.toggle()
 	notify(fmt.Sprintf("⏱️ 录音已满 %.0f 分钟，已自动结束并转写", maxRecording.Minutes()), 4000)
-}
-
-// Toggle is the client side: connect to the daemon and ask it to toggle.
-func Toggle() error {
-	conn, err := net.Dial("unix", SocketPath())
-	if err != nil {
-		return fmt.Errorf("daemon not running? (%w)", err)
-	}
-	defer conn.Close()
-	fmt.Fprintln(conn, "toggle")
-	resp, _ := bufio.NewReader(conn).ReadString('\n')
-	fmt.Print(resp)
-	return nil
-}
-
-// recoveredMarker is left behind when the daemon exits for systemd to restart
-// it, so the next start can announce a recovery rather than a plain start.
-func recoveredMarker() string {
-	return SocketPath() + ".recovering"
 }

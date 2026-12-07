@@ -138,6 +138,30 @@
   </section>
 
   <section class="card">
+    <h2>输出与行为</h2>
+    <div class="grid">
+      <label for="mode">输出模式</label>
+      <div>
+        <select id="mode">
+          <option value="clipboard">仅剪贴板（游戏推荐：安全零风控，手动 Ctrl+V）</option>
+          <option value="paste">自动粘贴（复制后自动发 Ctrl+V）</option>
+        </select>
+        <p class="hint">切换后立即生效，无需重启。打英雄联盟等带反作弊的游戏建议选「仅剪贴板」。</p>
+      </div>
+      <label for="stripPunct">句末标点</label>
+      <select id="stripPunct">
+        <option value="off">保留（正常文档输入）</option>
+        <option value="on">去掉末尾标点（游戏聊天更自然）</option>
+      </select>
+      <label for="hotkey" class="winOnly hidden">全局热键</label>
+      <div class="winOnly hidden">
+        <input id="hotkey" spellcheck="false" placeholder="F8 / Alt+V / Ctrl+Shift+Space">
+        <p class="hint">Windows 全局快捷键（立即生效），支持单键（F1-F12、Insert、Pause）或组合键（Alt+V 等）。</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="card">
     <h2>热词 <span id="hwCount" class="msg"></span></h2>
     <textarea id="hotwords" spellcheck="false"></textarea>
     <div class="row">
@@ -169,7 +193,7 @@
 <script>
 const $ = (id) => document.getElementById(id);
 const MODELS = {
-  funasr: ["FunAudioLLM/Fun-ASR-Nano-2512"],
+  funasr: ["FunAudioLLM/Fun-ASR-Nano-2512", "FunAudioLLM/SenseVoiceSmall", "iic/speech_paraformer-large_asr_nat-zh-cn-16k-common-vocab8404-pytorch"],
   qwen: ["Qwen/Qwen3-ASR-0.6B", "Qwen/Qwen3-ASR-1.7B"],
   whisper: ["large-v3", "large-v3-turbo", "medium", "small"],
 };
@@ -224,6 +248,10 @@ function renderForm(s) {
   $("compute").value = c.compute;
   $("lang").value = c.lang;
   $("sound").value = ["crystal", "pulse", "halo", "warp", "nebula", "sonar", "off"].includes(c.sound) ? c.sound : "crystal";
+  $("mode").value = c.mode === "clipboard" ? "clipboard" : "paste";
+  $("stripPunct").value = c.strip_punct === "on" ? "on" : "off";
+  $("hotkey").value = c.hotkey || "";
+  document.querySelectorAll(".winOnly").forEach((el) => el.classList.toggle("hidden", s.os !== "windows"));
   fillModels();
 
   const sel = $("source");
@@ -243,11 +271,13 @@ function renderForm(s) {
 }
 
 function formValues() {
-  return {
+  const v = {
     backend: $("backend").value, model: $("model").value, device: $("device").value,
     compute: $("compute").value, lang: $("lang").value, source: $("source").value,
-    sound: $("sound").value,
+    sound: $("sound").value, mode: $("mode").value, strip_punct: $("stripPunct").value,
   };
+  if (state && state.os === "windows") v.hotkey = $("hotkey").value.trim();
+  return v;
 }
 
 async function refresh(withForm = false) {
@@ -287,13 +317,15 @@ async function restartService(msg) {
     }
     await new Promise((r) => setTimeout(r, 1000));
   }
-  say(msg, "等待超时，请查看 journalctl --user -u voicetype", "bad");
+  const logHint = state && state.logPath ? state.logPath : "journalctl --user -u voicetype";
+  say(msg, "等待超时，请查看 " + logHint, "bad");
 }
 
 $("backend").addEventListener("change", () => {
   fillModels();
   const list = MODELS[$("backend").value] || [];
-  if (!list.includes($("model").value) && !$("model").value.startsWith("/")) $("model").value = list[0] || "";
+  const cur = $("model").value;
+  if (!list.includes(cur) && !cur.startsWith("/") && !/^[A-Za-z]:[\\/]/.test(cur)) $("model").value = list[0] || "";
 });
 $("soundPreview").onclick = () => api("/api/sound", { name: $("sound").value }).catch(() => {});
 $("sound").addEventListener("change", async () => {

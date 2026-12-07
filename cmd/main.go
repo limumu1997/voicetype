@@ -8,6 +8,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"runtime"
 
 	"voicetype/internal/dictation"
 	"voicetype/internal/setup"
@@ -38,6 +39,13 @@ const usage = `voicetype — 全局语音输入 (GNOME Wayland)
 
 func main() {
 	if len(os.Args) < 2 {
+		if runtime.GOOS == "windows" {
+			if err := dictation.RunDaemon(); err != nil {
+				fmt.Fprintln(os.Stderr, "error:", err)
+				os.Exit(1)
+			}
+			return
+		}
 		fmt.Print(usage)
 		os.Exit(1)
 	}
@@ -55,7 +63,11 @@ func main() {
 	case "install-hotkey":
 		binding := arg(2)
 		if binding == "" {
-			binding = "<Alt>v"
+			if runtime.GOOS == "windows" {
+				binding = "F8"
+			} else {
+				binding = "<Alt>v"
+			}
 		}
 		err = setup.Hotkey(binding)
 	case "uninstall":
